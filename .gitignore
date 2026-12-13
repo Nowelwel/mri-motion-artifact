@@ -1,0 +1,32 @@
+# Virtual environments
+.venv/
+venv/
+env/
+
+# Python caches
+__pycache__/
+*.py[cod]
+.ipynb_checkpoints/
+
+# Data & model artifacts (sinkronkan terpisah antar PC lokal & remote)
+data/raw/
+data/processed/
+data/synthetic/
+models/*.pt
+models/*.pth
+models/*.ckpt
+models/*.json
+results/
+
+# Build / packaging (.exe di-upload lewat GitHub Releases, bukan commit)
+build/
+dist/
+*.spec
+
+# Local UI state (last opened folder)
+.ui_state.json
+
+# OS / IDE
+.DS_Store
+Thumbs.db
+.vscode/

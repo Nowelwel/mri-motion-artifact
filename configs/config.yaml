@@ -1,0 +1,69 @@
+# Konfigurasi Proyek Motion Artifact Detection & Correction (MR-ART)
+# Semua path bersifat relatif terhadap root folder proyek agar portabel (GPU lokal & PC remote).
+
+project:
+  name: "motion-artifact-mri"
+  seed: 42
+
+paths:
+  raw_mrart: "data/raw/mrart"
+  processed_dir: "data/processed"
+  synthetic_dir: "data/synthetic"
+  models_dir: "models"
+  results_dir: "results"
+
+dataset:
+  openneuro_accession: "ds004173"
+  image_size: 256
+  # Rentang slice axial (proporsi tinggi volume 3D) untuk mengambil area otak informatif
+  slice_range: [0.30, 0.75]
+  slices_per_volume: 24
+  min_brain_fraction: 0.15
+  # Patient-level split (harus berjumlah 1.0)
+  split_ratios:
+    train: 0.70
+    val: 0.15
+    test: 0.15
+
+kspace_simulation:
+  # 4 tingkat keparahan sesuai PPT:
+  # 0: clean, 1: mild, 2: moderate, 3: severe
+  classes: ["clean", "mild", "moderate", "severe"]
+  levels:
+    clean:
+      num_motions: 0
+      max_translation_px: 0.0
+      max_rotation_deg: 0.0
+      corrupt_fraction: 0.0
+    mild:
+      num_motions: [1, 2]
+      max_translation_px: [1.5, 3.0]
+      max_rotation_deg: [1.0, 2.5]
+      corrupt_fraction: [0.10, 0.22]
+    moderate:
+      num_motions: [2, 4]
+      max_translation_px: [3.5, 6.5]
+      max_rotation_deg: [3.0, 5.5]
+      corrupt_fraction: [0.25, 0.45]
+    severe:
+      num_motions: [4, 7]
+      max_translation_px: [7.0, 12.0]
+      max_rotation_deg: [6.0, 11.0]
+      corrupt_fraction: [0.48, 0.75]
+
+training:
+  # Default ramah RTX 3050 6GB VRAM (bisa dinaikkan saat di PC remote)
+  amp: true
+  num_workers: 4
+  detection:
+    batch_size: 16
+    epochs: 25
+    lr: 0.0003
+    models: ["efficientnet_b0", "resnet50", "densenet121"]
+  correction:
+    batch_size: 8
+    epochs: 40
+    lr: 0.0002
+    # Hanya kelas mild & moderate yang masuk ke Modul 2 sesuai PPT
+    target_classes: ["mild", "moderate"]
+    models: ["vanilla_unet", "res_attention_unet", "pix2pix"]
