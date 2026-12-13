@@ -308,6 +308,11 @@ class MRIWorkstationApp(tk.Tk):
 
         # Tab 1 state
         self.current_vol: Optional[np.ndarray] = None
+        self.current_output_vol: Optional[np.ndarray] = None
+        self.current_vol_type: str = ""  # "nifti" | "dicom" | "array3d" | ""
+        self.current_nifti_affine: Optional[np.ndarray] = None
+        self.current_dicom_ds = None
+        self.current_slice_classes: List[str] = []
         self.current_input_img: Optional[np.ndarray] = None
         self.current_output_img: Optional[np.ndarray] = None
         self.current_source_name: str = ""
@@ -414,6 +419,7 @@ class MRIWorkstationApp(tk.Tk):
 
         self._make_btn(top, "Buka Gambar", self._open_image_file).pack(side="left", padx=6, pady=6)
         self._make_btn(top, "Proses", self._run_pipeline).pack(side="left", padx=2, pady=6)
+        self._make_btn(top, "Proses Full 3D", self._run_full_3d_pipeline).pack(side="left", padx=2, pady=6)
         self._make_btn(top, "Simpan", self._save_analysis_result).pack(side="left", padx=2, pady=6)
 
         self.file_label_var = tk.StringVar(value="")
@@ -522,17 +528,28 @@ class MRIWorkstationApp(tk.Tk):
             self.current_output_img = None
 
             name_lower = path.name.lower()
+            self.current_output_vol = None
+            self.current_slice_classes = []
+            self.current_nifti_affine = None
+            self.current_dicom_ds = None
+            self.current_vol_type = ""
+
             if name_lower.endswith((".nii.gz", ".nii")):
-                vol = self._get_volume(path)
+                nii = nib.as_closest_canonical(nib.load(str(path)))
+                vol = nii.get_fdata(dtype=np.float32)
+                self.current_nifti_affine = nii.affine
+                self.current_vol_type = "nifti"
                 self._load_3d_volume_to_analysis(vol)
             elif name_lower.endswith(".dcm"):
                 import pydicom
 
                 ds = pydicom.dcmread(str(path))
+                self.current_dicom_ds = ds
                 arr = ds.pixel_array.astype(np.float32)
                 if arr.ndim == 3:
                     # Multi-frame DICOM (N, H, W) -> transpose ke (H, W, N)
                     vol = np.transpose(arr, (1, 2, 0))
+                    self.current_vol_type = "dicom"
                     self._load_3d_volume_to_analysis(vol)
                 else:
                     self._load_2d_array_to_analysis(arr)
@@ -541,12 +558,14 @@ class MRIWorkstationApp(tk.Tk):
                     key = "image" if "image" in data.files else data.files[0]
                     arr = np.squeeze(data[key]).astype(np.float32)
                 if arr.ndim == 3:
+                    self.current_vol_type = "array3d"
                     self._load_3d_volume_to_analysis(arr)
                 else:
                     self._load_2d_array_to_analysis(arr)
             elif name_lower.endswith(".npy"):
                 arr = np.squeeze(np.load(path)).astype(np.float32)
                 if arr.ndim == 3:
+                    self.current_vol_type = "array3d"
                     self._load_3d_volume_to_analysis(arr)
                 else:
                     self._load_2d_array_to_analysis(arr)
@@ -590,6 +609,15 @@ class MRIWorkstationApp(tk.Tk):
         idx = int(self.slice_var.get())
         self.current_input_img = extract_slice(self.current_vol, "Axial", idx, size=256)
         self._show_input_image()
+        if self.current_output_vol is not None and idx < self.current_output_vol.shape[2]:
+            out_sl = extract_slice(self.current_output_vol, "Axial", idx, size=256)
+            self.current_output_img = out_sl
+            tk_out = array_to_tk_image(out_sl, VIEWPORT_SIZE)
+            self._tk_refs["out"] = tk_out
+            self.lbl_output_img.config(image=tk_out)
+            if idx < len(self.current_slice_classes):
+                c = self.current_slice_classes[idx]
+                self.status_var.set(f"Slice {idx}/{self.current_vol.shape[2]-1} | Kelas: {c}")
 
     def _show_input_image(self) -> None:
         if self.current_input_img is None:
@@ -630,14 +658,131 @@ class MRIWorkstationApp(tk.Tk):
 
         self.status_var.set(f"Selesai | {cls_name} ({action})")
 
+    def _run_full_3d_pipeline(self) -> None:
+        """Memproses seluruh slice pada volume 3D (.dcm multi-frame / .nii.gz / .npz 3D)."""
+        if self.current_vol is None:
+            messagebox.showinfo(
+                "Bukan Volume 3D",
+                "Tombol 'Proses Full 3D' digunakan untuk file 3D (.dcm multi-frame, .nii.gz, atau .npz 3D).\n"
+                "Untuk gambar 2D biasa, gunakan tombol 'Proses'.",
+            )
+            return
+
+        vol = self.current_vol
+        h, w, depth = vol.shape
+        out_vol = vol.copy()
+        fixed_slices: List[int] = []
+        slice_classes: List[str] = []
+
+        for z in range(depth):
+            raw_sl = vol[:, :, z]
+            raw_clean = np.nan_to_num(raw_sl, nan=0.0, posinf=0.0, neginf=0.0).astype(np.float32)
+            lo = float(np.percentile(raw_clean, 1.0))
+            hi = float(np.percentile(raw_clean, 99.5))
+
+            if hi - lo < 1e-6:
+                slice_classes.append("Bersih")
+                continue
+
+            # Orientasi sama dengan tampilan Axial (rot90)
+            sl_rot = np.rot90(raw_clean)
+            sl_norm = np.clip((sl_rot - lo) / (hi - lo), 0.0, 1.0).astype(np.float32)
+            sl_256 = resize_2d(sl_norm, 256)
+
+            cls_name, _ = self.engine.classify(sl_256, filename="")
+            slice_classes.append(cls_name)
+
+            if cls_name in ("Ringan", "Sedang"):
+                fixed_slices.append(z)
+                corr_256 = self.engine.correct(sl_256)
+                # Kembalikan ke ukuran & orientasi asli slice serta skala intensitas asli
+                rh, rw = sl_rot.shape
+                corr_orig_rot = zoom(corr_256, (rh / 256.0, rw / 256.0), order=1)
+                corr_orig_rot = np.clip(corr_orig_rot, 0.0, 1.0) * (hi - lo) + lo
+                out_vol[:, :, z] = np.rot90(corr_orig_rot, k=-1).astype(np.float32)
+
+            if z % 10 == 0 or z == depth - 1:
+                self.status_var.set(f"Memproses Full 3D: slice {z + 1}/{depth}...")
+                self.update_idletasks()
+
+        self.current_output_vol = out_vol
+        self.current_slice_classes = slice_classes
+
+        # Format daftar nomor slice secara ringkas (gabungkan nomor berurutan jadi rentang, misal 155-160)
+        def _format_ranges(nums: List[int]) -> str:
+            if not nums:
+                return "-"
+            ranges = []
+            start = prev = nums[0]
+            for n in nums[1:]:
+                if n == prev + 1:
+                    prev = n
+                else:
+                    ranges.append(f"{start}-{prev}" if start != prev else f"{start}")
+                    start = prev = n
+            ranges.append(f"{start}-{prev}" if start != prev else f"{start}")
+            return ", ".join(ranges)
+
+        fixed_str = _format_ranges(fixed_slices)
+        self.cls_var.set(f"{len(fixed_slices)}/{depth} slice dikoreksi")
+        self.action_var.set(f"Slice: {fixed_str}" if fixed_slices else "Tidak ada slice yang dikoreksi")
+
+        # Tampilkan slice yang sedang aktif di viewport kanan
+        self._on_analysis_slice_change("")
+        self.status_var.set(f"Selesai Full 3D | Slice dikoreksi: {fixed_str}")
+
     def _save_analysis_result(self) -> None:
         if self.current_input_img is None:
             messagebox.showinfo("Info", "Belum ada gambar untuk disimpan.")
             return
         last_dir = self.ui_state.get("last_open_dir", str(PROJECT_ROOT))
+        init_dir = last_dir if Path(last_dir).exists() else str(PROJECT_ROOT)
+
+        # Jika sudah memproses Full 3D, tawarkan simpan sebagai 1 file 3D lengkap (.dcm / .nii.gz)
+        if self.current_output_vol is not None:
+            stem = self.current_source_name.replace(".nii.gz", "").replace(".nii", "").replace(".dcm", "")
+            if self.current_vol_type == "dicom" and self.current_dicom_ds is not None:
+                save_path = filedialog.asksaveasfilename(
+                    title="Simpan DICOM Lengkap",
+                    initialdir=init_dir,
+                    defaultextension=".dcm",
+                    initialfile=f"{stem}_corrected.dcm",
+                    filetypes=[("DICOM File", "*.dcm")],
+                )
+                if not save_path:
+                    return
+                ds_out = self.current_dicom_ds.copy()
+                orig_dtype = ds_out.pixel_array.dtype
+                # Transpose balik (H, W, N) -> (N, H, W)
+                vol_nhw = np.transpose(self.current_output_vol, (2, 0, 1))
+                if np.issubdtype(orig_dtype, np.integer):
+                    info = np.iinfo(orig_dtype)
+                    vol_cast = np.clip(np.rint(vol_nhw), info.min, info.max).astype(orig_dtype)
+                else:
+                    vol_cast = vol_nhw.astype(orig_dtype)
+                ds_out.PixelData = vol_cast.tobytes()
+                ds_out.save_as(save_path)
+                self.status_var.set(f"DICOM 3D tersimpan: {save_path}")
+                return
+
+            if self.current_vol_type == "nifti":
+                save_path = filedialog.asksaveasfilename(
+                    title="Simpan NIfTI 3D Lengkap",
+                    initialdir=init_dir,
+                    defaultextension=".nii.gz",
+                    initialfile=f"{stem}_corrected.nii.gz",
+                    filetypes=[("NIfTI Compressed", "*.nii.gz"), ("NIfTI", "*.nii")],
+                )
+                if not save_path:
+                    return
+                affine = self.current_nifti_affine if self.current_nifti_affine is not None else np.eye(4)
+                nib.save(nib.Nifti1Image(self.current_output_vol.astype(np.float32), affine), save_path)
+                self.status_var.set(f"NIfTI 3D tersimpan: {save_path}")
+                return
+
         save_path = filedialog.asksaveasfilename(
             title="Simpan Hasil",
-            initialdir=last_dir if Path(last_dir).exists() else str(PROJECT_ROOT),
+            initialdir=init_dir,
             defaultextension=".png",
             initialfile=f"hasil_{self.current_class.lower()}.png",
             filetypes=[("PNG Image", "*.png")],
