@@ -500,9 +500,10 @@ class MRIWorkstationApp(tk.Tk):
             title="Pilih Gambar MRI",
             initialdir=initial_dir,
             filetypes=[
-                ("Semua Citra MRI", "*.nii.gz *.nii *.npy *.png *.jpg *.jpeg"),
+                ("Semua Citra MRI", "*.nii.gz *.nii *.dcm *.npz *.npy *.png *.jpg *.jpeg"),
                 ("NIfTI 3D", "*.nii.gz *.nii"),
-                ("NumPy Array", "*.npy"),
+                ("DICOM", "*.dcm"),
+                ("NumPy Array", "*.npz *.npy"),
                 ("Gambar 2D", "*.png *.jpg *.jpeg"),
             ],
         )
@@ -523,27 +524,36 @@ class MRIWorkstationApp(tk.Tk):
             name_lower = path.name.lower()
             if name_lower.endswith((".nii.gz", ".nii")):
                 vol = self._get_volume(path)
-                self.current_vol = vol
-                max_z = vol.shape[2] - 1
-                mid_z = int(max_z * 0.52)
-                self.analysis_slider.config(from_=0, to=max_z)
-                self.slice_var.set(mid_z)
-                if not self.slice_frame.winfo_ismapped():
-                    self.slice_frame.pack(fill="x", padx=6, pady=(0, 6), after=self.tab_main.winfo_children()[0])
-                self.current_input_img = extract_slice(vol, "Axial", mid_z, size=256)
-            else:
-                self.current_vol = None
-                if self.slice_frame.winfo_ismapped():
-                    self.slice_frame.pack_forget()
-                if name_lower.endswith(".npy"):
-                    arr = np.load(path)
-                    if arr.ndim == 3:
-                        arr = arr[:, :, arr.shape[2] // 2]
-                    self.current_input_img = resize_2d(normalize_2d(arr), 256)
+                self._load_3d_volume_to_analysis(vol)
+            elif name_lower.endswith(".dcm"):
+                import pydicom
+
+                ds = pydicom.dcmread(str(path))
+                arr = ds.pixel_array.astype(np.float32)
+                if arr.ndim == 3:
+                    # Multi-frame DICOM (N, H, W) -> transpose ke (H, W, N)
+                    vol = np.transpose(arr, (1, 2, 0))
+                    self._load_3d_volume_to_analysis(vol)
                 else:
-                    pil = Image.open(path).convert("L")
-                    arr = np.asarray(pil, dtype=np.float32) / 255.0
-                    self.current_input_img = resize_2d(arr, 256)
+                    self._load_2d_array_to_analysis(arr)
+            elif name_lower.endswith(".npz"):
+                with np.load(path) as data:
+                    key = "image" if "image" in data.files else data.files[0]
+                    arr = np.squeeze(data[key]).astype(np.float32)
+                if arr.ndim == 3:
+                    self._load_3d_volume_to_analysis(arr)
+                else:
+                    self._load_2d_array_to_analysis(arr)
+            elif name_lower.endswith(".npy"):
+                arr = np.squeeze(np.load(path)).astype(np.float32)
+                if arr.ndim == 3:
+                    self._load_3d_volume_to_analysis(arr)
+                else:
+                    self._load_2d_array_to_analysis(arr)
+            else:
+                pil = Image.open(path).convert("L")
+                arr = np.asarray(pil, dtype=np.float32) / 255.0
+                self._load_2d_array_to_analysis(arr, already_normalized=True)
 
             self.file_label_var.set(path.name)
             self._show_input_image()
@@ -556,6 +566,23 @@ class MRIWorkstationApp(tk.Tk):
         except Exception as exc:
             messagebox.showerror("Error", str(exc))
             self.status_var.set("Gagal membuka file.")
+
+    def _load_3d_volume_to_analysis(self, vol: np.ndarray) -> None:
+        self.current_vol = vol
+        max_z = vol.shape[2] - 1
+        mid_z = int(max_z * 0.52)
+        self.analysis_slider.config(from_=0, to=max_z)
+        self.slice_var.set(mid_z)
+        if not self.slice_frame.winfo_ismapped():
+            self.slice_frame.pack(fill="x", padx=6, pady=(0, 6), after=self.tab_main.winfo_children()[0])
+        self.current_input_img = extract_slice(vol, "Axial", mid_z, size=256)
+
+    def _load_2d_array_to_analysis(self, arr: np.ndarray, already_normalized: bool = False) -> None:
+        self.current_vol = None
+        if self.slice_frame.winfo_ismapped():
+            self.slice_frame.pack_forget()
+        normed = arr if already_normalized else normalize_2d(arr)
+        self.current_input_img = resize_2d(normed, 256)
 
     def _on_analysis_slice_change(self, _val: str) -> None:
         if self.current_vol is None:

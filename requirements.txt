@@ -8,6 +8,7 @@ tqdm>=4.66.0
 
 # Medical imaging & image metrics
 nibabel>=5.2.0
+pydicom>=2.4.0
 scikit-image>=0.22.0
 PyWavelets>=1.5.0
 Pillow>=10.2.0
